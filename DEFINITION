@@ -1,0 +1,10 @@
+Fix a 256 bit key K, an unsigned 128 bit target T, and parameters k = 5, b = 28, N = 2^(b + 1) = 2^29. Write H_K(m) for the first 16 raw bytes of standard keyed BLAKE3 under K, compared as unsigned big endian 128 bit integers.
+
+A HashJoin solution is a perfect binary tree of height k with 32 distinct leaf indices in {0, ..., N - 1} whose labels satisfy:
+
+  leaf i:     L(i)  = H_K(LE32(i))
+  merge A, B: A * B = H_K(min(A, B) || max(A, B)),  requiring A >> (128 - b) = B >> (128 - b)
+
+and whose root label is strictly below T. Here LE32(i) is 4 byte little endian and labels are concatenated in raw output byte order.
+
+Because A * B is symmetric, orient each internal node so the subtree with the smaller minimum leaf index comes first. The canonical proof lists the 32 leaf indices from left to right.

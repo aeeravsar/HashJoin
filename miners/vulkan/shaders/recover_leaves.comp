@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "graph.glsl"
+#include "blake3_common.glsl"
+
+void main()
+{
+    const uint id = gl_GlobalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * WORKGROUP_SIZE;
+    for (uint i = id; i < pc.count; i += stride) {
+        const uvec4 label = leaf(pc.key_lo, pc.key_hi, i);
+        for (uint m = 0u; m < LEAF_TARGETS; ++m) {
+            if (label == meta.targets[m])
+                atomicMin(meta.indices[m], i);
+        }
+    }
+}

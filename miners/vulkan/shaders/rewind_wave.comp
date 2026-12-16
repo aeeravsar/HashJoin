@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "graph.glsl"
+
+void main()
+{
+    const uint bucket = gl_GlobalInvocationID.x;
+    if (bucket >= pc.buckets || meta.retry_wave == 0u)
+        return;
+    const uint side = pc.level & 1u;
+    const uint size = meta.data[checkpoint_slot(bucket)];
+    meta.data[size_slot(side, bucket)] = size;
+    release_tail(side, bucket, pages_for(size));
+    meta.data[wave_count_slot(bucket)] = 0u;
+}

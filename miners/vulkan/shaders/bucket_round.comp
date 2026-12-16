@@ -1,0 +1,168 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifdef SUBGROUP_REFILL
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+#include "records.glsl"
+
+const uint end_of_chain = 0xffffu;
+shared uint heads[INNER_SLOTS];
+shared uint next_packed[MAX_RECORDS / 2];
+shared uint s_pages[MAX_PAGES];
+shared uint s_cursor;
+
+uvec4 read_bucket(uint slot)
+{
+    return load_record(s_pages[slot / PAGE_RECORDS], slot % PAGE_RECORDS);
+}
+
+uint get_next(uint idx)
+{
+    const uint word = next_packed[idx >> 1u];
+    return ((idx & 1u) == 0u) ? (word & 0xffffu) : (word >> 16u);
+}
+
+void record_root(uvec4 a, uvec4 b)
+{
+    const uint slot = atomicAdd(meta.roots_lo, 1u);
+    if (slot == 0xffffffffu)
+        atomicAdd(meta.roots_hi, 1u);
+    // The claim protects the stored pair even when the low counter wraps.
+    if (slot < MAX_ROOTS && atomicCompSwap(meta.claimed_roots[slot], 0u, 1u) == 0u) {
+        meta.roots[2u * slot] = a;
+        meta.roots[2u * slot + 1u] = b;
+    }
+}
+
+void scatter_next(uvec4 a, inout uint j, inout PendingOutput pending)
+{
+    const uvec4 b = read_bucket(j);
+    j = get_next(j);
+    const uvec4 label = merge(pc.key_lo, pc.key_hi, a, b);
+    finish_output(pending);
+    pending = reserve_output(label);
+}
+
+void refill_scatter(uint count)
+{
+    uint j = end_of_chain;
+    uvec4 a;
+    PendingOutput pending = no_output;
+#ifdef SUBGROUP_REFILL
+    bool exhausted = false;
+    const uint steps = min(8u, (count + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE);
+    // Keep election and broadcast in workgroup-uniform control flow so core
+    // Vulkan guarantees reconvergence after the elected lane's atomic.
+    for (;;) {
+        for (uint step = 0u; step < steps; ++step) {
+            for (uint attempt = 0u; attempt < 3u; ++attempt) {
+                const bool need = j == end_of_chain && !exhausted;
+                const uvec4 idle = subgroupBallot(need);
+                const uint requests = subgroupBallotBitCount(idle);
+                const bool leader = subgroupElect();
+                uint base = 0u;
+                if (leader && requests != 0u)
+                    base = atomicAdd(s_cursor, requests);
+                base = subgroupBroadcastFirst(base);
+                const uint i = base + subgroupBallotExclusiveBitCount(idle);
+                exhausted = exhausted || base + requests >= count;
+                if (need && i < count) {
+                    j = get_next(i);
+                    if (j != end_of_chain)
+                        a = read_bucket(i);
+                }
+            }
+            if (j != end_of_chain)
+                scatter_next(a, j, pending);
+        }
+        barrier();
+        if (s_cursor >= count)
+            break;
+        // All lanes must see the same cursor before any start the next batch.
+        barrier();
+    }
+    while (j != end_of_chain)
+        scatter_next(a, j, pending);
+#else
+    for (;;) {
+        while (j == end_of_chain) {
+            const uint i = atomicAdd(s_cursor, 1u);
+            if (i >= count)
+                break;
+            j = get_next(i);
+            if (j != end_of_chain)
+                a = read_bucket(i);
+        }
+        if (j == end_of_chain)
+            break;
+        scatter_next(a, j, pending);
+    }
+#endif
+    finish_output(pending);
+}
+
+void main()
+{
+    const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (group >= pc.count || skip_wave())
+        return;
+    const uint side = (pc.level + 1u) & 1u;
+    const uint bucket = pc.first + group;
+    const uint count = meta.data[size_slot(side, bucket)];
+    if (count < 2u)
+        return;
+    const uint pages = directory(side, bucket);
+    const uint lane = gl_LocalInvocationIndex;
+    if (lane < pages_for(count))
+        s_pages[lane] = meta.data[pages + lane];
+    for (uint i = lane; i < pc.inner_slots; i += WORKGROUP_SIZE)
+        heads[i] = end_of_chain;
+    if (mode == SCATTER && lane == 0u)
+        s_cursor = 0u;
+    barrier();
+    // Each invocation writes both links in every packed word it owns.
+    for (uint base = 2u * lane; base < count; base += 2u * WORKGROUP_SIZE) {
+        const uint slot0 = (big_endian(read_bucket(base).x) >> pc.prefix_shift) & (pc.inner_slots - 1u);
+        const uint n0 = atomicExchange(heads[slot0], base);
+        uint n1 = end_of_chain;
+        if (base + 1u < count) {
+            const uint slot1 = (big_endian(read_bucket(base + 1u).x) >> pc.prefix_shift) & (pc.inner_slots - 1u);
+            n1 = atomicExchange(heads[slot1], base + 1u);
+        }
+        next_packed[base >> 1u] = n0 | (n1 << 16u);
+    }
+    barrier();
+
+    if (mode == SCATTER) {
+        refill_scatter(count);
+        return;
+    }
+
+    for (uint i = lane; i < count; i += WORKGROUP_SIZE) {
+        uint j = get_next(i);
+        if (j == end_of_chain)
+            continue;
+        const uvec4 a = read_bucket(i);
+        for (; j != end_of_chain; j = get_next(j)) {
+            const uvec4 b = read_bucket(j);
+            const uvec4 label = merge(pc.key_lo, pc.key_hi, a, b);
+            if (mode == ROOT) {
+                if (lex_less(label, pc.target))
+                    record_root(a, b);
+            } else {
+                if (mode == MATCH) {
+                    for (uint m = 0u; m < pc.target_count; ++m) {
+                        if (label == meta.targets[m] &&
+                            atomicCompSwap(meta.found_children[m], 0u, 1u) == 0u) {
+                            meta.children[2u * m] = a;
+                            meta.children[2u * m + 1u] = b;
+                        }
+                    }
+                } else {
+                    emit_label(label);
+                }
+            }
+        }
+    }
+}

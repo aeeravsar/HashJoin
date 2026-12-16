@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "graph.glsl"
+
+void main()
+{
+    const uint bucket = gl_GlobalInvocationID.x;
+    const bool exact = pc.headroom == 0u;
+    if (bucket >= pc.buckets || (exact ? meta.retry_wave == 0u : meta.failure != 0u))
+        return;
+
+    const uint side = pc.level & 1u;
+    const uint size = meta.data[size_slot(side, bucket)];
+    uint needed;
+    if (exact) {
+        needed = size + meta.data[wave_count_slot(bucket)];
+        if (needed > MAX_RECORDS) {
+            fail_wave(BUCKET_CAPACITY, bucket, needed);
+            return;
+        }
+    } else {
+        meta.data[checkpoint_slot(bucket)] = size;
+        needed = min(size + pc.headroom, uint(MAX_RECORDS));
+    }
+
+    const uint wanted = pages_for(needed);
+    const uint allocated_slot_index = allocated_slot(side, bucket);
+    const uint pages = directory(side, bucket);
+    uint allocated = meta.data[allocated_slot_index];
+    while (allocated < wanted) {
+        const int page = pop_page();
+        if (page < 0) {
+            if (exact)
+                fail_wave(PAGE_POOL, bucket, needed);
+            break;
+        }
+        meta.data[pages + allocated++] = uint(page);
+    }
+    meta.data[allocated_slot_index] = allocated;
+
+    // Exact top-up starts at the restored checkpoint and publishes fresh IDs.
+    const uint base = size / PAGE_RECORDS;
+    uvec2 desc = uvec2(invalid_wave_page);
+    if (base < allocated)
+        desc.x = (base << WAVE_PAGE_BITS) | meta.data[pages + base];
+    if (base + 1u < allocated)
+        desc.y = ((base + 1u) << WAVE_PAGE_BITS) | meta.data[pages + base + 1u];
+    meta.wave_desc[bucket] = desc;
+}

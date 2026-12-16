@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "graph.glsl"
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    if (i == 0u) {
+        meta.retried_waves += meta.retry_wave;
+        meta.retry_wave = 0u;
+    }
+    if (meta.bad_scatter != 0u) {
+        if (i == 0u && meta.failure == 0u) {
+            meta.failure = BAD_SCATTER;
+            meta.failure_level = pc.level;
+        }
+        return;
+    }
+    if (meta.failure != 0u || i >= pc.count)
+        return;
+    const uint side = (pc.level + 1u) & 1u;
+    const uint bucket = pc.first + i;
+    release_tail(side, bucket, 0u);
+    meta.data[size_slot(side, bucket)] = 0u;
+}

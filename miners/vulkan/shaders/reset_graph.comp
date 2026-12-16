@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "graph.glsl"
+
+void main()
+{
+    const uint id = gl_GlobalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * WORKGROUP_SIZE;
+    if (id == 0u)
+        meta.free_top = int(pc.num_pages);
+    for (uint i = id; i < pc.num_pages; i += stride)
+        meta.data[i] = i;
+    for (uint i = id; i < pc.buckets; i += stride) {
+        meta.data[size_slot(0u, i)] = 0u;
+        meta.data[size_slot(1u, i)] = 0u;
+        meta.data[allocated_slot(0u, i)] = 0u;
+        meta.data[allocated_slot(1u, i)] = 0u;
+    }
+}
