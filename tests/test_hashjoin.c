@@ -143,6 +143,35 @@ static void test_prefix_failures(hashjoin_params_t p, uint64_t nonce,
     free(sol.proofs);
 }
 
+static void test_subtree_prefix_order(void)
+{
+    static const uint32_t indices[HASHJOIN_LEAF_COUNT] = {
+        245, 7099, 4312, 7275,
+        2055, 4813, 5261, 7568,
+        886, 1354, 925, 2709,
+        3783, 5211, 4417, 6095,
+        287, 2075, 1273, 5883,  /* L2 failure in pairs 8 and 9 */
+        4087, 4088, 4724, 8011, /* L1 failure in pair 10 */
+        634, 6589, 889, 7123,
+        2523, 2636, 4736, 8041
+    };
+    const hashjoin_params_t p = {HASHJOIN_K, 12};
+    const uint64_t nonce = 1;
+    const uint8_t target[HASHJOIN_LABEL_BYTES] = {[1] = 0x10};
+    uint8_t key[HASHJOIN_KEY_BYTES], proof[HASHJOIN_PROOF_BYTES];
+
+    hashjoin_derive_key(p, header, HEADER_LEN, nonce, key);
+    for (unsigned i = 0; i < HASHJOIN_LEAF_COUNT; ++i) {
+        store32_le(proof + 4 * i, indices[i]);
+    }
+    /* Bit 1 of the starting pair selects which failing quartet is visited first. */
+    for (unsigned start = 0; start < 32; ++start) {
+        hashjoin_status_t expected = (start & 2u) ? HASHJOIN_ERR_PREFIX_1 : HASHJOIN_ERR_PREFIX_2;
+        assert(verify(p, nonce, proof, target, start) == expected);
+        assert(hashjoin_verify_keyed(p, key, proof, target, start) == expected);
+    }
+}
+
 static void test_small_graph_and_adversarial(void)
 {
     const hashjoin_params_t p = {HASHJOIN_K, 12};
@@ -376,6 +405,7 @@ int main(int argc, char **argv)
     }
     test_blake3();
     test_structure_and_bits();
+    test_subtree_prefix_order();
     test_small_graph_and_adversarial();
     test_production_golden();
     fputs("test-hashjoin: all tests passed\n", stderr);

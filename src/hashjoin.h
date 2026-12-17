@@ -63,7 +63,9 @@ HASHJOIN_API void hashjoin_pow_id(const uint8_t key[HASHJOIN_KEY_BYTES],
                                 uint8_t out[HASHJOIN_ID_BYTES]);
 
 /* The caller supplies exactly HASHJOIN_PROOF_BYTES of proof data.
-   Leaf-pair checking starts at start_pair % 16.
+   Subtree checking proceeds depth-first from leaf pair start_pair % 16.
+   The first failing prefix constraint in that traversal determines the
+   HASHJOIN_ERR_PREFIX_* result. Proof validity is independent of start_pair.
    On success, non-NULL root and pow_id receive HASHJOIN_LABEL_BYTES and
    HASHJOIN_ID_BYTES respectively. Either may alias proof. When both are
    non-NULL, their buffers must be disjoint. */

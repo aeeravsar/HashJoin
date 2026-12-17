@@ -135,48 +135,50 @@ static hashjoin_status_t check_structure(hashjoin_params_t p, const uint8_t *pro
     return HASHJOIN_OK;
 }
 
+static hashjoin_status_t check_subtree(uint8_t b, const uint32_t key[8],
+                                       const uint32_t indices[HASHJOIN_LEAF_COUNT],
+                                       unsigned pos, unsigned level, unsigned start_pair,
+                                       uint8_t label[HASHJOIN_LABEL_BYTES])
+{
+    if (level == 0) {
+        hash_leaf(key, indices[pos], label);
+        return HASHJOIN_OK;
+    }
+
+    uint8_t child[2][HASHJOIN_LABEL_BYTES];
+    unsigned half = 1u << (level - 1);
+    unsigned first = level == 1 ? 0u : (start_pair >> (level - 2)) & 1u;
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned next = first ^ i;
+        hashjoin_status_t status = check_subtree(b, key, indices, pos + next * half,
+                                                 level - 1, start_pair, child[next]);
+        if (status != HASHJOIN_OK) {
+            return status;
+        }
+    }
+    if (!hashjoin_prefix_match(child[0], child[1], b)) {
+        return HASHJOIN_ERR_PREFIX_1 + (level - 1);
+    }
+    hash_merge(key, child[0], child[1], label);
+    return HASHJOIN_OK;
+}
+
 static hashjoin_status_t check_labels(hashjoin_params_t p, const uint32_t key[8],
                                       const uint32_t indices[HASHJOIN_LEAF_COUNT],
                                       const uint8_t target[HASHJOIN_LABEL_BYTES],
                                       unsigned start_pair, uint8_t *root)
 {
-    static const hashjoin_status_t prefix_errors[] = {
-        HASHJOIN_ERR_PREFIX_2, HASHJOIN_ERR_PREFIX_3, HASHJOIN_ERR_PREFIX_4,
-        HASHJOIN_ERR_PREFIX_5
-    };
-    enum { pair_count = HASHJOIN_LEAF_COUNT / 2 };
-    uint8_t labels[HASHJOIN_LEAF_COUNT][HASHJOIN_LABEL_BYTES];
-    start_pair %= pair_count;
-
-    /* Check the first pair before hashing any of the other pairs. */
-    for (unsigned i = 0; i < pair_count; ++i) {
-        unsigned leaf = 2 * ((start_pair + i) % pair_count);
-        hash_leaf(key, indices[leaf], labels[leaf]);
-        hash_leaf(key, indices[leaf + 1], labels[leaf + 1]);
-        if (!hashjoin_prefix_match(labels[leaf], labels[leaf + 1], p.b)) {
-            return HASHJOIN_ERR_PREFIX_1;
-        }
+    uint8_t label[HASHJOIN_LABEL_BYTES];
+    hashjoin_status_t status = check_subtree(p.b, key, indices, 0, HASHJOIN_K,
+                                             start_pair % (HASHJOIN_LEAF_COUNT / 2), label);
+    if (status != HASHJOIN_OK) {
+        return status;
     }
-
-    /* Level 1 prefixes were checked as each leaf pair was hashed. */
-    unsigned count = pair_count;
-    for (unsigned level = 1; level <= HASHJOIN_K; ++level, count /= 2) {
-        if (level > 1) {
-            for (unsigned i = 0; i < count; ++i) {
-                if (!hashjoin_prefix_match(labels[2 * i], labels[2 * i + 1], p.b)) {
-                    return prefix_errors[level - 2];
-                }
-            }
-        }
-        for (unsigned i = 0; i < count; ++i) {
-            hash_merge(key, labels[2 * i], labels[2 * i + 1], labels[i]);
-        }
-    }
-    if (!hashjoin_root_meets_target(labels[0], target)) {
+    if (!hashjoin_root_meets_target(label, target)) {
         return HASHJOIN_ERR_ROOT_TARGET;
     }
     if (root != NULL) {
-        memcpy(root, labels[0], HASHJOIN_LABEL_BYTES);
+        memcpy(root, label, HASHJOIN_LABEL_BYTES);
     }
     return HASHJOIN_OK;
 }
