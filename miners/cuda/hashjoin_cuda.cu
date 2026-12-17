@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <inttypes.h>
 #include <stdexcept>
 #include <string>
@@ -658,9 +659,19 @@ void print_proof(const Options &options, uint64_t nonce, const Proof &proof)
     std::printf("\n\n");
     check_stdout();
 }
+
+Target label_bytes(uint4 label)
+{
+    Target bytes;
+    store32_le(bytes.data(), label.x);
+    store32_le(bytes.data() + 4, label.y);
+    store32_le(bytes.data() + 8, label.z);
+    store32_le(bytes.data() + 12, label.w);
+    return bytes;
+}
+
 struct MiningRecovery {
-    std::vector<Proof> proofs;
-    size_t replayed = 0, duplicates = 0;
+    size_t replayed = 0, proofs = 0, duplicates = 0;
 };
 
 template<class MinerType>
@@ -669,20 +680,46 @@ MiningRecovery recover_proofs(MinerType &miner, const Options &options, uint64_t
 {
     MiningRecovery result;
     warn_root_overflow(nonce, state);
+    KeyBytes key_bytes;
+    for (size_t i = 0; i < key_bytes.size() / 4; ++i) {
+        store32_le(key_bytes.data() + 4 * i, key.word[i]);
+    }
+
+    struct Candidate {
+        u32 index;
+        Target label;
+    };
+    std::array<Candidate, max_roots> candidates;
+    u32 unique = 0;
     const u32 count = stored_roots(state);
     for (u32 i = 0; i < count; ++i) {
         if (duplicate_root(state, i)) {
             continue;
         }
         check_interrupt();
+        const auto &pair = state.roots[i];
+        auto &candidate = candidates[unique++];
+        candidate.index = i;
+        hashjoin_merge(key_bytes.data(), label_bytes(pair.left).data(), label_bytes(pair.right).data(),
+                       candidate.label.data());
+    }
+    std::sort(candidates.begin(), candidates.begin() + unique, [](const Candidate &a, const Candidate &b) {
+        const int order = std::memcmp(a.label.data(), b.label.data(), a.label.size());
+        return order != 0 ? order < 0 : a.index < b.index;
+    });
+
+    for (u32 i = 0; i < unique; ++i) {
+        check_interrupt();
         ++result.replayed;
         Proof proof;
-        if (!miner.recover(key, state.roots[i], proof)) {
+        if (!miner.recover(key, state.roots[candidates[i].index], proof)) {
             ++result.duplicates;
             continue;
         }
         options.verify(nonce, proof);
-        result.proofs.push_back(proof);
+        check_interrupt();
+        print_proof(options, nonce, proof);
+        ++result.proofs;
     }
     return result;
 }
@@ -710,10 +747,6 @@ bool mine(const Options &options, const cudaDeviceProp &device)
                 complete = false;
             }
             recovery = recover_proofs(miner, options, nonce, key, search.state);
-            check_interrupt();
-            for (const auto &proof : recovery.proofs) {
-                print_proof(options, nonce, proof);
-            }
         }
 
         check_interrupt();
@@ -721,7 +754,7 @@ bool mine(const Options &options, const cudaDeviceProp &device)
                      nonce, search.state.root_count);
         if (!options.no_recover) {
             std::fprintf(stderr, " replayed=%zu proofs=%zu duplicate leaves=%zu",
-                         recovery.replayed, recovery.proofs.size(), recovery.duplicates);
+                         recovery.replayed, recovery.proofs, recovery.duplicates);
         }
         std::fprintf(stderr, " wave retries=%u wall=%.3f ms graph memory=%.3f GiB\n",
                      search.state.retried_waves, 1000.0 * seconds(Clock::now() - begin),

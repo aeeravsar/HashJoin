@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "bytes.h"
 #include "cli.h"
 #include "vulkan_solver.h"
 
@@ -92,6 +93,45 @@ static int duplicate_root(const State *state, unsigned index)
     return 0;
 }
 
+typedef struct {
+    unsigned index;
+    uint8_t label[HASHJOIN_LABEL_BYTES];
+} RootCandidate;
+
+static int compare_roots(const void *first, const void *second)
+{
+    const RootCandidate *a = first, *b = second;
+    const int order = memcmp(a->label, b->label, sizeof(a->label));
+    if (order != 0)
+        return order;
+    return (a->index > b->index) - (a->index < b->index);
+}
+
+static unsigned sort_roots(const State *state, const uint32_t key_words[8], RootCandidate candidates[MAX_ROOTS])
+{
+    uint8_t key[HASHJOIN_KEY_BYTES];
+    for (unsigned i = 0; i < HASHJOIN_KEY_BYTES / 4; ++i)
+        store32_le(key + 4 * i, key_words[i]);
+
+    unsigned unique = 0;
+    const unsigned count = vulkan_stored_roots(state);
+    for (unsigned i = 0; i < count && !vulkan_signal; ++i) {
+        if (duplicate_root(state, i))
+            continue;
+        const WinningPair *pair = &state->roots[i];
+        uint8_t left[HASHJOIN_LABEL_BYTES], right[HASHJOIN_LABEL_BYTES];
+        for (unsigned word = 0; word < HASHJOIN_LABEL_BYTES / 4; ++word) {
+            store32_le(left + 4 * word, pair->left[word]);
+            store32_le(right + 4 * word, pair->right[word]);
+        }
+        candidates[unique].index = i;
+        hashjoin_merge(key, left, right, candidates[unique].label);
+        ++unique;
+    }
+    qsort(candidates, unique, sizeof(*candidates), compare_roots);
+    return unique;
+}
+
 static int mine(Context *ctx, const Options *options, int no_recover)
 {
     Graph graph = {0};
@@ -113,14 +153,13 @@ static int mine(Context *ctx, const Options *options, int no_recover)
 
         const uint64_t roots = vulkan_root_count(&search.state);
         warn_root_overflow(nonce, roots);
-        Proof verified[MAX_ROOTS];
+        RootCandidate candidates[MAX_ROOTS];
         unsigned replayed = 0, proofs = 0, duplicates = 0;
-        const unsigned count = no_recover ? 0 : vulkan_stored_roots(&search.state);
+        const unsigned count = no_recover ? 0 : sort_roots(&search.state, pc.key, candidates);
         for (unsigned j = 0; j < count && !vulkan_signal; ++j) {
-            if (duplicate_root(&search.state, j))
-                continue;
-            uint8_t *proof = verified[proofs];
-            const enum Recovery status = vulkan_recover_proof(&graph, pc, nonce, &search.state.roots[j], proof);
+            Proof proof;
+            const WinningPair *root = &search.state.roots[candidates[j].index];
+            const enum Recovery status = vulkan_recover_proof(&graph, pc, nonce, root, proof);
             if (status == RECOVERY_INTERRUPTED)
                 break;
             ++replayed;
@@ -136,12 +175,13 @@ static int mine(Context *ctx, const Options *options, int no_recover)
                 ok = 0;
                 break;
             }
+            if (vulkan_signal)
+                break;
+            ok = emit_proof(options, nonce, proof);
+            if (!ok)
+                break;
             ++proofs;
         }
-        if (!ok || vulkan_signal)
-            break;
-        for (unsigned j = 0; ok && j < proofs; ++j)
-            ok = emit_proof(options, nonce, verified[j]);
         if (!ok || vulkan_signal)
             break;
         if (!no_recover && roots > MAX_ROOTS)
