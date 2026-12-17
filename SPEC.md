@@ -26,13 +26,15 @@ The 32-byte graph key `K` is the first 32 output bytes of standard unkeyed BLAKE
 K = BLAKE3("HASHJOIN-KEY" || u8(k) || u8(b) || u8(LABEL_BYTES) || H || LE64(nonce))
 ```
 
+Key derivation takes time proportional to the length of `H`. Consensus integrations that require constant-time verification should bound `|H|` (for example, by using a fixed-size block header) or pass a pre-derived `K` to the verifier.
+
 ## 4. Label Functions and Target
 
 Define `H_K(m) = BLAKE3_KEYED(K, m)[0:16]`, taking the first 16 raw output bytes of standard keyed BLAKE3 under `K`.
 
 At level 0, leaf `i` has label `H_K(LE32(i))`. At every level from 1 through 5, sibling labels `A` and `B` MUST agree on their first `b` bits (`A >> (128 - b) == B >> (128 - b)`). Their parent label is `H_K(min(A, B) || max(A, B))`. Equal child labels are permitted when their leaves are distinct.
 
-The level 5 root label `L_root` MUST satisfy `L_root < T`, where `0 <= T < 2^128`. Equality fails; `T = 0` admits no proof.
+The level 5 root label `L_root` MUST satisfy `L_root < T`, where `0 <= T < 2^128`. Equality fails. `T = 0` admits no proof.
 
 Note (single-compression equivalence): leaf inputs (4 bytes) and merge inputs (32 bytes) each fit in one 64-byte BLAKE3 block. `H_K(m)` equals one 7-round BLAKE3 compression with `K` loaded as 8 little-endian 32-bit words, `m` zero-padded to 64 bytes as 16 little-endian 32-bit words, `counter = 0`, `block_len = 4` (leaf) or `32` (merge), and `flags = KEYED_HASH | CHUNK_START | CHUNK_END | ROOT = 0x1b`, taking the first 16 little-endian bytes of the output words.
 
@@ -48,7 +50,7 @@ The proof `P` is 128 bytes encoding 32 leaf indices `i[0..31]` in left-to-right 
 4. At levels 1 through 5, every sibling pair agrees on its first `b` bits and its parent label follows Section 4.
 5. The level 5 root label satisfies `L_root < T`.
 
-Note (verification order): check length, parameters, range, canonical order, and distinctness before hashing. Derive `K` once, check one leaf pair first to reject non-colliding input in two keyed compressions (a randomized starting pair avoids fixed-pair precomputation), then check the remaining pairs, levels 1 through 5, and `L_root < T` (63 keyed compressions total).
+Check length, parameters, range, canonical order, and distinctness before hashing. Derive `K` once or use a pre-derived key. The reference verifier checks subtrees depth-first from leaf pair `start_pair % 16`. It checks that pair after 2 keyed compressions, then checks its sibling pair and reaches their L2 prefix check after 6. The first L3 and L4 prefix checks cover 8 and 16 leaves and take 14 and 30 compressions, respectively. The L5 merge and `L_root < T` check finish the traversal at 63 keyed compressions. When prefix constraints fail on different branches, `start_pair` can change the reported failure level. Proof validity is independent of `start_pair`.
 
 ## 6. Proof Identifier (Optional)
 
@@ -58,11 +60,13 @@ Note (verification order): check length, parameters, range, canonical order, and
 PoW_ID = BLAKE3("HASHJOIN-ID" || K || P)
 ```
 
+`PoW_ID` excludes `T`, so the same proof keeps its identifier across nested share targets, and consensus callers must derive `T` independently or commit it in `H`.
+
 ## Appendix A. Golden Vector (Normative)
 
 ### Production Proof
 
-Parameters: `k = 5`, `b = 28`, 8-byte ASCII header `HASHJOIN`. Byte strings are lowercase hex; `nonce` and `leaf_idx` are decimal.
+Parameters: `k = 5`, `b = 28`, 8-byte ASCII header `HASHJOIN`. Byte strings are lowercase hex. `nonce` and `leaf_idx` are decimal.
 
 ```
 k=5
